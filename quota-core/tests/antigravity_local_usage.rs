@@ -1,4 +1,6 @@
-use quota_core::antigravity::local_usage::{normalize_quota_response, project_id, user_agent};
+use quota_core::antigravity::local_usage::{
+    normalize_quota_response, project_id, user_agent, with_account_track, ACCOUNT_TRACK_HEADER,
+};
 use serde_json::json;
 
 fn quota_payload() -> serde_json::Value {
@@ -286,4 +288,37 @@ fn a_bucket_without_the_disabled_flag_keeps_its_fraction() {
     let usage = normalize_quota_response(&quota_payload(), None);
 
     assert_eq!(usage.windows[0].remaining_percent, Some(88));
+}
+
+#[test]
+fn account_track_header_is_sent_when_present() {
+    let client = reqwest::Client::new();
+    let request = with_account_track(
+        client.post("https://example.invalid/v1internal:loadCodeAssist"),
+        Some("consumer"),
+    )
+    .build()
+    .expect("build request");
+
+    assert_eq!(ACCOUNT_TRACK_HEADER, "x-aicode-account-track");
+    assert_eq!(
+        request
+            .headers()
+            .get(ACCOUNT_TRACK_HEADER)
+            .and_then(|value| value.to_str().ok()),
+        Some("consumer")
+    );
+}
+
+#[test]
+fn account_track_header_is_omitted_when_absent() {
+    let client = reqwest::Client::new();
+    let request = with_account_track(
+        client.post("https://example.invalid/v1internal:loadCodeAssist"),
+        None,
+    )
+    .build()
+    .expect("build request");
+
+    assert!(!request.headers().contains_key(ACCOUNT_TRACK_HEADER));
 }

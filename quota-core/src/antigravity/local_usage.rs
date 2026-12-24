@@ -377,6 +377,7 @@ pub async fn fetch_local_usage() -> Result<ProviderUsage, LocalUsageError> {
         })?;
 
     let access_token = resolve_access_token(&client, &credentials, &oauth).await?;
+    let account_track = credentials.auth_method.as_deref();
 
     // loadCodeAssist names the project the quota call needs.
     let load = post_code_assist(
@@ -396,6 +397,7 @@ pub async fn fetch_local_usage() -> Result<ProviderUsage, LocalUsageError> {
                 "pluginType": "GEMINI"
             }
         }),
+        account_track,
     )
     .await?;
 
@@ -410,6 +412,7 @@ pub async fn fetch_local_usage() -> Result<ProviderUsage, LocalUsageError> {
         &access_token,
         FETCH_MODELS_ENDPOINT,
         &project_payload,
+        account_track,
     )
     .await?;
 
@@ -419,6 +422,7 @@ pub async fn fetch_local_usage() -> Result<ProviderUsage, LocalUsageError> {
         &access_token,
         RETRIEVE_QUOTA_ENDPOINT,
         &project_payload,
+        account_track,
     )
     .await?;
 
@@ -486,15 +490,28 @@ async fn resolve_access_token(
         .ok_or(LocalUsageError::RefreshRejected)
 }
 
+pub const ACCOUNT_TRACK_HEADER: &str = "x-aicode-account-track";
+
+pub fn with_account_track(
+    request: reqwest::RequestBuilder,
+    account_track: Option<&str>,
+) -> reqwest::RequestBuilder {
+    match account_track {
+        Some(track) => request.header(ACCOUNT_TRACK_HEADER, track),
+        None => request,
+    }
+}
+
 async fn post_code_assist(
     client: &reqwest::Client,
     oauth: &OauthClient,
     access_token: &str,
     endpoint: &str,
     payload: &Value,
+    account_track: Option<&str>,
 ) -> Result<Value, LocalUsageError> {
     let url = format!("{}/{}", oauth.code_assist_base, endpoint);
-    let response = client
+    let request = client
         .post(&url)
         .header(
             reqwest::header::AUTHORIZATION,
@@ -503,7 +520,8 @@ async fn post_code_assist(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .header(reqwest::header::ACCEPT, "*/*")
         .header(reqwest::header::USER_AGENT, user_agent(endpoint))
-        .header("x-goog-api-client", X_GOOG_API_CLIENT)
+        .header("x-goog-api-client", X_GOOG_API_CLIENT);
+    let response = with_account_track(request, account_track)
         .json(payload)
         .send()
         .await

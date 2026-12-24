@@ -59,6 +59,9 @@ pub struct LocalAntigravityCredentials {
     /// Milliseconds since the epoch, matching what Google writes.
     pub expiry_date_ms: Option<i64>,
     pub email: Option<String>,
+    /// The account track reported in the keyring payload (for example
+    /// `consumer`), sent as `x-aicode-account-track` on quota requests.
+    pub auth_method: Option<String>,
     /// The OAuth client these credentials were issued to, read from the id
     /// token's `aud` claim. Google binds a refresh token to its issuing client,
     /// so refreshing with any other client's id fails with
@@ -97,6 +100,7 @@ impl fmt::Debug for LocalAntigravityCredentials {
             )
             .field("expiry_date_ms", &self.expiry_date_ms)
             .field("email", &self.email)
+            .field("auth_method", &self.auth_method)
             .field("issued_to_client_id", &self.issued_to_client_id)
             .field("cli_owned", &self.cli_owned)
             .finish()
@@ -176,6 +180,7 @@ pub fn read_local_credentials_in(
             .filter(|token| !token.is_empty()),
         expiry_date_ms: creds.expiry_date,
         email: read_active_google_email(gemini_home),
+        auth_method: None,
         issued_to_client_id: creds
             .id_token
             .as_deref()
@@ -237,6 +242,8 @@ pub fn read_active_google_email(gemini_home: &Path) -> Option<String> {
 /// Where the Antigravity CLI stores its token, as written by Go's `go-keyring`.
 pub const KEYRING_SERVICE: &str = "gemini";
 pub const KEYRING_USER: &str = "antigravity";
+/// Newer `agy` releases store the unified sign-in under this keyring user.
+pub const KEYRING_UNIFIED_USER: &str = "antigravity-unified";
 
 /// The Credential Manager target name go-keyring writes on Windows, which is
 /// `service:user`. The Rust store would otherwise look up `user.service`
@@ -255,6 +262,7 @@ pub fn parse_keyring_secret(
         id_token: Option<String>,
         /// The current payload carries the address on its own and no id token.
         id_token_email: Option<String>,
+        auth_method: Option<String>,
         token: Option<KeyringToken>,
     }
 
@@ -320,6 +328,12 @@ pub fn parse_keyring_secret(
                     .filter(|value| !value.is_empty())
                     .map(str::to_string)
             }),
+        auth_method: secret
+            .auth_method
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string),
         issued_to_client_id: secret
             .id_token
             .as_deref()
@@ -340,6 +354,22 @@ pub fn read_keyring_credentials() -> Result<LocalAntigravityCredentials, LocalCr
     read_keyring_secret().and_then(|secret| parse_keyring_secret(&secret))
 }
 
+pub fn read_keyring_secret() -> Result<String, LocalCredentialError> {
+    read_keyring_secret_fallback(read_keyring_secret_for_user)
+}
+
+/// Try `KEYRING_USER` first and fall back to `KEYRING_UNIFIED_USER` only when
+/// the first entry is absent. Other errors are returned immediately.
+pub fn read_keyring_secret_fallback(
+    mut read_for_user: impl FnMut(&str) -> Result<String, LocalCredentialError>,
+) -> Result<String, LocalCredentialError> {
+    match read_for_user(KEYRING_USER) {
+        Ok(secret) => Ok(secret),
+        Err(LocalCredentialError::NotFound) => read_for_user(KEYRING_UNIFIED_USER),
+        Err(err) => Err(err),
+    }
+}
+
 /// Read the raw keyring payload on macOS through `/usr/bin/security`.
 ///
 /// The CLI writes the entry with that same tool (macOS go-keyring shells out to
@@ -347,7 +377,7 @@ pub fn read_keyring_credentials() -> Result<LocalAntigravityCredentials, LocalCr
 /// unlock prompt appears. The `keyring` crate talks to the Security framework
 /// as a different client and does prompt, so macOS does not use it here.
 #[cfg(target_os = "macos")]
-fn read_keyring_secret() -> Result<String, LocalCredentialError> {
+fn read_keyring_secret_for_user(user: &str) -> Result<String, LocalCredentialError> {
     // `security` exits with 44 when no item matches the service.
     const ITEM_NOT_FOUND: i32 = 44;
 
@@ -357,7 +387,7 @@ fn read_keyring_secret() -> Result<String, LocalCredentialError> {
             "-s",
             KEYRING_SERVICE,
             "-a",
-            KEYRING_USER,
+            user,
             "-w",
         ])
         .output()
@@ -378,8 +408,8 @@ fn read_keyring_secret() -> Result<String, LocalCredentialError> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn read_keyring_secret() -> Result<String, LocalCredentialError> {
-    let entry = keyring_entry().map_err(|err| LocalCredentialError::Unreadable(err.to_string()))?;
+fn read_keyring_secret_for_user(user: &str) -> Result<String, LocalCredentialError> {
+    let entry = keyring_entry(user).map_err(|err| LocalCredentialError::Unreadable(err.to_string()))?;
 
     match read_keyring_text(&entry) {
         Ok(secret) => Ok(secret),
@@ -407,19 +437,24 @@ pub fn decode_keyring_blob(blob: Vec<u8>) -> keyring::Result<String> {
 }
 
 #[cfg(all(not(windows), not(target_os = "macos")))]
-fn keyring_entry() -> keyring::Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)
+fn keyring_entry(user: &str) -> keyring::Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, user)
 }
 
 /// The `keyring` wrapper has no way to pass a target name, so the entry is
 /// built through `keyring-core` once the wrapper has set up the default store.
 #[cfg(windows)]
-fn keyring_entry() -> keyring::Result<keyring_core::Entry> {
+fn keyring_entry(user: &str) -> keyring::Result<keyring_core::Entry> {
     if keyring::Entry::store_status().is_err() {
         return Err(keyring::Error::NoDefaultStore);
     }
-    let modifiers = std::collections::HashMap::from([("target", WINDOWS_KEYRING_TARGET)]);
-    keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, KEYRING_USER, &modifiers)
+    let target = if user == KEYRING_USER {
+        WINDOWS_KEYRING_TARGET.to_string()
+    } else {
+        format!("{}:{}", KEYRING_SERVICE, user)
+    };
+    let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
+    keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE, user, &modifiers)
 }
 
 /// Credentials for whichever Antigravity sign-in we can find.

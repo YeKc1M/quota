@@ -206,8 +206,8 @@ fn reading_never_writes_to_the_credentials_file() {
 // ---------------------------------------------------------------------------
 
 use quota_core::antigravity::local::{
-    decode_keyring_blob, parse_keyring_secret, read_cli_credentials_in, KEYRING_SERVICE,
-    KEYRING_USER, WINDOWS_KEYRING_TARGET,
+    decode_keyring_blob, parse_keyring_secret, read_cli_credentials_in, read_keyring_secret_fallback,
+    KEYRING_SERVICE, KEYRING_UNIFIED_USER, KEYRING_USER, WINDOWS_KEYRING_TARGET,
 };
 
 /// Builds an id token shaped like the one the Antigravity CLI stores.
@@ -409,4 +409,111 @@ fn the_cli_token_file_is_cli_owned() {
 
     assert!(credentials.cli_owned);
     assert_eq!(credentials.email.as_deref(), Some("person@example.com"));
+}
+
+#[test]
+fn keyring_constants_keep_legacy_user_and_add_unified_user() {
+    assert_eq!(KEYRING_USER, "antigravity");
+    assert_eq!(KEYRING_UNIFIED_USER, "antigravity-unified");
+    assert_eq!(WINDOWS_KEYRING_TARGET, "gemini:antigravity");
+}
+
+#[test]
+fn keyring_fallback_uses_legacy_entry_without_reading_unified() {
+    let mut users = Vec::new();
+    let secret = read_keyring_secret_fallback(|user| {
+        users.push(user.to_string());
+        Ok("legacy-secret".to_string())
+    })
+    .expect("read legacy");
+
+    assert_eq!(secret, "legacy-secret");
+    assert_eq!(users, vec![KEYRING_USER.to_string()]);
+}
+
+#[test]
+fn keyring_fallback_reads_unified_only_after_legacy_not_found() {
+    let mut users = Vec::new();
+    let secret = read_keyring_secret_fallback(|user| {
+        users.push(user.to_string());
+        if user == KEYRING_USER {
+            Err(LocalCredentialError::NotFound)
+        } else {
+            Ok("unified-secret".to_string())
+        }
+    })
+    .expect("read unified");
+
+    assert_eq!(secret, "unified-secret");
+    assert_eq!(
+        users,
+        vec![KEYRING_USER.to_string(), KEYRING_UNIFIED_USER.to_string()]
+    );
+}
+
+#[test]
+fn keyring_fallback_preserves_non_not_found_errors_without_trying_unified() {
+    let mut users = Vec::new();
+    let result = read_keyring_secret_fallback(|user| -> Result<String, LocalCredentialError> {
+        users.push(user.to_string());
+        Err(LocalCredentialError::Unreadable("locked keyring".to_string()))
+    });
+
+    assert!(matches!(result, Err(LocalCredentialError::Unreadable(_))));
+    assert_eq!(users, vec![KEYRING_USER.to_string()]);
+}
+
+#[test]
+fn keyring_fallback_reports_unified_not_found_when_both_are_missing() {
+    let mut users = Vec::new();
+    let result = read_keyring_secret_fallback(|user| {
+        users.push(user.to_string());
+        Err(LocalCredentialError::NotFound)
+    });
+
+    assert!(matches!(result, Err(LocalCredentialError::NotFound)));
+    assert_eq!(
+        users,
+        vec![KEYRING_USER.to_string(), KEYRING_UNIFIED_USER.to_string()]
+    );
+}
+
+#[test]
+fn parses_raw_antigravity_unified_json_with_auth_method() {
+    let raw = r#"{"auth_method":"consumer","unified":true,"id_token_email":"person@example.com","token":{"access_token":"ya29-unified","token_type":"Bearer","refresh_token":"1//unified-refresh","expiry":"2027-01-01T00:00:00Z"}}"#;
+    let credentials = parse_keyring_secret(raw).expect("parse unified secret");
+
+    assert_eq!(credentials.access_token, "ya29-unified");
+    assert_eq!(credentials.refresh_token.as_deref(), Some("1//unified-refresh"));
+    assert_eq!(credentials.email.as_deref(), Some("person@example.com"));
+    assert_eq!(credentials.expiry_date_ms, Some(1_798_761_600_000));
+    assert_eq!(credentials.auth_method.as_deref(), Some("consumer"));
+    assert!(credentials.cli_owned);
+}
+
+#[test]
+fn auth_method_is_trimmed_and_blank_or_missing_becomes_none() {
+    let padded = current_keyring_secret().replace("\"consumer\"", "\"  consumer  \"");
+    let credentials = parse_keyring_secret(&padded).expect("parse padded auth_method");
+    assert_eq!(credentials.auth_method.as_deref(), Some("consumer"));
+
+    let blank = current_keyring_secret().replace("\"consumer\"", "\"   \"");
+    let credentials = parse_keyring_secret(&blank).expect("parse blank auth_method");
+    assert_eq!(credentials.auth_method, None);
+
+    let missing = r#"{"token":{"access_token":"ya29-access"}}"#;
+    let credentials = parse_keyring_secret(missing).expect("parse missing auth_method");
+    assert_eq!(credentials.auth_method, None);
+}
+
+#[test]
+fn file_credentials_have_no_auth_method() {
+    let home = temp_home("no-auth-method");
+    write(
+        &home,
+        "oauth_creds.json",
+        r#"{"access_token":"ya29-access"}"#,
+    );
+    let credentials = read_local_credentials_in(&home).expect("read credentials");
+    assert_eq!(credentials.auth_method, None);
 }
